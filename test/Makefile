@@ -1,6 +1,6 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -I../ -Itest
-SRC = ../src/resp.c
+CFLAGS = -Wall -Wextra -I../ -Itest -I../lib/.dep/include
+SRC = ../src/resp.c ../lib/finwo/buf/src/buf.c
 
 TESTS = $(wildcard *.c)
 BINS = $(TESTS:.c=)

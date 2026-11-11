@@ -11,6 +11,29 @@
 
 static void resp_free_internal(resp_object *o);
 
+/* Appends a NUL terminator that is not counted in len */
+static int resp_buf_terminate(struct buf *b) {
+  if (!b) return -1;
+  if (buf_append_byte(b, '\0') != 0) return -1;
+  b->len--;
+  return 0;
+}
+
+/* Replaces the contents of b with dat/len, terminated */
+static int resp_buf_set(struct buf *b, const char *dat, size_t len) {
+  if (!b) return -1;
+  buf_clear(b);
+  if (len > 0 && buf_append(b, dat, len) != 0) {
+    buf_clear(b);
+    return -1;
+  }
+  if (resp_buf_terminate(b) != 0) {
+    buf_clear(b);
+    return -1;
+  }
+  return 0;
+}
+
 int resp_read_buf(const char *buf, size_t len, resp_object **out_obj) {
   if (!out_obj) return -1;
 
@@ -69,8 +92,9 @@ int resp_read_buf(const char *buf, size_t len, resp_object **out_obj) {
           return -1;  // Incomplete, need more data
         }
         line[i] = '\0';
-        if (output->u.s) free(output->u.s);
-        output->u.s = strdup(line);
+        if (resp_buf_set(&output->u.s, line, i) != 0) {
+          return -1;
+        }
       }
       break;
 
@@ -99,8 +123,9 @@ int resp_read_buf(const char *buf, size_t len, resp_object **out_obj) {
           return -1;  // Incomplete, need more data
         }
         line[i] = '\0';
-        if (output->u.s) free(output->u.s);
-        output->u.s = strdup(line);
+        if (resp_buf_set(&output->u.s, line, i) != 0) {
+          return -1;
+        }
       }
       break;
 
@@ -162,8 +187,11 @@ int resp_read_buf(const char *buf, size_t len, resp_object **out_obj) {
         line[i]          = '\0';
         long data_length = strtol(line, NULL, 10);
 
-        if (data_length < 0) {
-          output->u.s = NULL;
+        if (data_length < -1) {
+          return -1;  // Invalid length
+        } else if (data_length == -1) {
+          output->is_null = 1;
+          buf_clear(&output->u.s);
         } else if (data_length == 0) {
           // Null bulk string or empty string - need \r\n
 
@@ -173,18 +201,19 @@ int resp_read_buf(const char *buf, size_t len, resp_object **out_obj) {
           } else {
             return -1;  // Incomplete, need more data
           }
-          if (output->u.s) free(output->u.s);
-          output->u.s = strdup("");
+          output->is_null = 0;
+          if (resp_buf_set(&output->u.s, "", 0) != 0) {
+            return -1;
+          }
         } else {
           // Read data_length bytes
           if ((size_t)data_length > remaining) {
             return -1;  // not enough data
           }
-          if (output->u.s) free(output->u.s);
-          output->u.s = malloc((size_t)data_length + 1);
-          if (!output->u.s) return -1;
-          memcpy(output->u.s, p, (size_t)data_length);
-          output->u.s[data_length] = '\0';
+          output->is_null = 0;
+          if (resp_buf_set(&output->u.s, p, (size_t)data_length) != 0) {
+            return -1;
+          }
           p += data_length;
           remaining -= data_length;
           // Skip \r\n
@@ -192,8 +221,7 @@ int resp_read_buf(const char *buf, size_t len, resp_object **out_obj) {
             p += 2;
             remaining -= 2;
           } else {
-            free(output->u.s);
-            output->u.s = NULL;
+            buf_clear(&output->u.s);
             return -1;  // Incomplete, need more data
           }
         }
@@ -228,9 +256,12 @@ int resp_read_buf(const char *buf, size_t len, resp_object **out_obj) {
         line[i]    = '\0';
         long items = strtol(line, NULL, 10);
 
-        if (items < 0 || items > 65536) {
+        if ((items < 0 && items != -1) || items > 65536) {
           return -1;
         }
+
+        output->is_null = items == -1;
+        size_t count    = items > 0 ? (size_t)items : 0;
 
         // Initialize array if needed
         if (!output->u.arr.elem) {
@@ -238,7 +269,7 @@ int resp_read_buf(const char *buf, size_t len, resp_object **out_obj) {
           output->u.arr.elem = NULL;
         }
 
-        for (size_t j = 0; j < (size_t)items; j++) {
+        for (size_t j = 0; j < count; j++) {
           if (remaining == 0) {
             return -1;
           }
@@ -266,7 +297,10 @@ int resp_read_buf(const char *buf, size_t len, resp_object **out_obj) {
 
 static int resp_read_byte(int fd) {
   unsigned char c;
-  ssize_t       n = read(fd, &c, 1);
+  ssize_t       n;
+  do {
+    n = read(fd, &c, 1);
+  } while (n < 0 && errno == EINTR);
   if (n != 1) {
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
     return -1;
@@ -304,7 +338,10 @@ resp_object *resp_read(int fd) {
         free(o);
         return NULL;
       }
-      o->u.s = strdup(line);
+      if (resp_buf_set(&o->u.s, line, strlen(line)) != 0) {
+        free(o);
+        return NULL;
+      }
       break;
     case '-':
       o->type = RESPT_ERROR;
@@ -312,7 +349,10 @@ resp_object *resp_read(int fd) {
         free(o);
         return NULL;
       }
-      o->u.s = strdup(line);
+      if (resp_buf_set(&o->u.s, line, strlen(line)) != 0) {
+        free(o);
+        return NULL;
+      }
       break;
     case ':':
       {
@@ -331,32 +371,48 @@ resp_object *resp_read(int fd) {
           return NULL;
         }
         long len = strtol(line, NULL, 10);
-        if (len < 0 || len > (long)MAX_BULK_LEN) {
+        if ((len < 0 && len != -1) || len > (long)MAX_BULK_LEN) {
           free(o);
           return NULL;
         }
         o->type = RESPT_BULK;
-        if (len == 0) {
-          o->u.s = strdup("");
+        if (len == -1) {
+          o->is_null = 1;
+        } else if (len == 0) {
+          if (resp_buf_set(&o->u.s, "", 0) != 0) {
+            free(o);
+            return NULL;
+          }
           if (resp_read_line(fd, line, sizeof(line)) != 0) {
-            free(o->u.s);
+            buf_clear(&o->u.s);
             free(o);
             return NULL;
           }
         } else {
-          o->u.s = malloc((size_t)len + 1);
-          if (!o->u.s) {
+          char *tmp = malloc((size_t)len);
+          if (!tmp) {
             free(o);
             return NULL;
           }
-          if (read(fd, o->u.s, (size_t)len) != (ssize_t)len) {
-            free(o->u.s);
+          size_t got = 0;
+          while (got < (size_t)len) {
+            ssize_t n = read(fd, tmp + got, (size_t)len - got);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+              free(tmp);
+              free(o);
+              return NULL;
+            }
+            got += (size_t)n;
+          }
+          if (resp_buf_set(&o->u.s, tmp, (size_t)len) != 0) {
+            free(tmp);
             free(o);
             return NULL;
           }
-          o->u.s[len] = '\0';
+          free(tmp);
           if (resp_read_byte(fd) != '\r' || resp_read_byte(fd) != '\n') {
-            free(o->u.s);
+            buf_clear(&o->u.s);
             free(o);
             return NULL;
           }
@@ -370,18 +426,19 @@ resp_object *resp_read(int fd) {
           return NULL;
         }
         long n = strtol(line, NULL, 10);
-        if (n < 0 || n > 65536) {
+        if ((n < 0 && n != -1) || n > 65536) {
           free(o);
           return NULL;
         }
         o->type       = RESPT_ARRAY;
-        o->u.arr.n    = (size_t)n;
-        o->u.arr.elem = n ? calloc((size_t)n, sizeof(resp_object)) : NULL;
-        if (n && !o->u.arr.elem) {
+        o->is_null    = n == -1;
+        o->u.arr.n    = n > 0 ? (size_t)n : 0;
+        o->u.arr.elem = n > 0 ? calloc((size_t)n, sizeof(resp_object)) : NULL;
+        if (n > 0 && !o->u.arr.elem) {
           free(o);
           return NULL;
         }
-        for (size_t i = 0; i < (size_t)n; i++) {
+        for (size_t i = 0; i < o->u.arr.n; i++) {
           resp_object *sub = resp_read(fd);
           if (!sub) {
             for (size_t j = 0; j < i; j++) resp_free_internal(&o->u.arr.elem[j]);
@@ -404,7 +461,7 @@ resp_object *resp_read(int fd) {
 static void resp_free_internal(resp_object *o) {
   if (!o) return;
   if (o->type == RESPT_SIMPLE || o->type == RESPT_ERROR || o->type == RESPT_BULK) {
-    free(o->u.s);
+    buf_clear(&o->u.s);
   } else if (o->type == RESPT_ARRAY) {
     for (size_t i = 0; i < o->u.arr.n; i++) resp_free_internal(&o->u.arr.elem[i]);
     free(o->u.arr.elem);
@@ -420,10 +477,10 @@ resp_object *resp_deep_copy(const resp_object *o) {
   if (!o) return NULL;
   resp_object *c = (resp_object *)calloc(1, sizeof(resp_object));
   if (!c) return NULL;
-  c->type = o->type;
+  c->type    = o->type;
+  c->is_null = o->is_null;
   if (o->type == RESPT_SIMPLE || o->type == RESPT_ERROR || o->type == RESPT_BULK) {
-    c->u.s = o->u.s ? strdup(o->u.s) : NULL;
-    if (o->u.s && !c->u.s) {
+    if (resp_buf_set(&c->u.s, o->u.s.dat, o->u.s.len) != 0) {
       free(c);
       return NULL;
     }
@@ -461,83 +518,85 @@ resp_object *resp_map_get(const resp_object *o, const char *key) {
   if (!o || !key || o->type != RESPT_ARRAY) return NULL;
   size_t n = o->u.arr.n;
   if (n & 1) return NULL;
+  size_t klen = strlen(key);
   for (size_t i = 0; i < n; i += 2) {
     const resp_object *k = &o->u.arr.elem[i];
-    const char        *s = (k->type == RESPT_BULK || k->type == RESPT_SIMPLE) ? k->u.s : NULL;
-    if (s && strcmp(s, key) == 0 && i + 1 < n) return (resp_object *)&o->u.arr.elem[i + 1];
+    if (k->type != RESPT_BULK && k->type != RESPT_SIMPLE) continue;
+    if (!k->u.s.dat) continue;
+    if (k->u.s.len == klen && (klen == 0 || memcmp(k->u.s.dat, key, klen) == 0) && i + 1 < n) {
+      return (resp_object *)&o->u.arr.elem[i + 1];
+    }
   }
   return NULL;
 }
 
-const char *resp_map_get_string(const resp_object *o, const char *key) {
+const struct buf *resp_map_get_buf(const resp_object *o, const char *key) {
   resp_object *val = resp_map_get(o, key);
   if (!val) return NULL;
-  if (val->type == RESPT_BULK || val->type == RESPT_SIMPLE) return val->u.s;
+  if (val->type == RESPT_BULK || val->type == RESPT_SIMPLE) return &val->u.s;
   return NULL;
 }
 
 void resp_map_set(resp_object *o, const char *key, resp_object *value) {
   if (!o || !key || o->type != RESPT_ARRAY) return;
+  size_t klen = strlen(key);
   for (size_t i = 0; i + 1 < o->u.arr.n; i += 2) {
     const resp_object *k = &o->u.arr.elem[i];
-    const char        *s = (k->type == RESPT_BULK || k->type == RESPT_SIMPLE) ? k->u.s : NULL;
-    if (s && strcmp(s, key) == 0 && i + 1 < o->u.arr.n) {
-      resp_free(&o->u.arr.elem[i + 1]);
+    if (k->type != RESPT_BULK && k->type != RESPT_SIMPLE) continue;
+    if (!k->u.s.dat) continue;
+    if (k->u.s.len == klen && (klen == 0 || memcmp(k->u.s.dat, key, klen) == 0) &&
+        i + 1 < o->u.arr.n) {
+      resp_free_internal(&o->u.arr.elem[i + 1]);
       o->u.arr.elem[i + 1] = *value;
       free(value);
       return;
     }
   }
-  resp_array_append_bulk(o, key);
+  struct buf key_buf = {.alloc = NULL, .dat = (char *)key, .len = klen, .cap = 0};
+  resp_array_append_bulk(o, &key_buf);
   resp_array_append_obj(o, value);
 }
 
-static int resp_append_object(char **buf, size_t *cap, size_t *len, const resp_object *o) {
-  if (!o) return -1;
-  size_t need = *len + 256;
-  if (o->type == RESPT_BULK || o->type == RESPT_SIMPLE || o->type == RESPT_ERROR) {
-    size_t slen = o->u.s ? strlen(o->u.s) : 0;
-    need        = *len + 32 + slen + 2;
-  } else if (o->type == RESPT_ARRAY) {
-    need = *len + 32;
-    for (size_t i = 0; i < o->u.arr.n; i++) need += 64;
-  }
-  if (need > *cap) {
-    size_t newcap = need + 4096;
-    char  *n      = realloc(*buf, newcap);
-    if (!n) return -1;
-    *buf = n;
-    *cap = newcap;
-  }
+static int resp_append_object(struct buf *buf, const resp_object *o) {
+  if (!buf || !o) return -1;
+  char header[32];
+  int  hlen;
   switch (o->type) {
     case RESPT_SIMPLE:
-      {
-        const char *s = o->u.s ? o->u.s : "";
-        *len += (size_t)snprintf(*buf + *len, *cap - *len, "+%s\r\n", s);
-        break;
-      }
     case RESPT_ERROR:
       {
-        const char *s = o->u.s ? o->u.s : "";
-        *len += (size_t)snprintf(*buf + *len, *cap - *len, "-%s\r\n", s);
+        if (buf_append_byte(buf, o->type == RESPT_SIMPLE ? '+' : '-') != 0) return -1;
+        if (o->u.s.len > 0 && buf_append(buf, o->u.s.dat, o->u.s.len) != 0) return -1;
+        if (buf_append(buf, "\r\n", 2) != 0) return -1;
         break;
       }
     case RESPT_INT:
-      *len += (size_t)snprintf(*buf + *len, *cap - *len, ":%lld\r\n", (long long)o->u.i);
+      hlen = snprintf(header, sizeof(header), ":%lld\r\n", (long long)o->u.i);
+      if (hlen < 0 || buf_append(buf, header, (size_t)hlen) != 0) return -1;
       break;
     case RESPT_BULK:
       {
-        const char *s    = o->u.s ? o->u.s : "";
-        size_t      slen = strlen(s);
-        *len += (size_t)snprintf(*buf + *len, *cap - *len, "$%zu\r\n%s\r\n", slen, s);
+        if (o->is_null) {
+          if (buf_append(buf, "$-1\r\n", 5) != 0) return -1;
+          break;
+        }
+        hlen = snprintf(header, sizeof(header), "$%zu\r\n", o->u.s.len);
+        if (hlen < 0 || buf_append(buf, header, (size_t)hlen) != 0) return -1;
+        if (o->u.s.len > 0 && buf_append(buf, o->u.s.dat, o->u.s.len) != 0) return -1;
+        if (buf_append(buf, "\r\n", 2) != 0) return -1;
         break;
       }
     case RESPT_ARRAY:
       {
+        if (o->is_null) {
+          if (buf_append(buf, "*-1\r\n", 5) != 0) return -1;
+          break;
+        }
         size_t n = o->u.arr.n;
-        *len += (size_t)snprintf(*buf + *len, *cap - *len, "*%zu\r\n", n);
+        hlen     = snprintf(header, sizeof(header), "*%zu\r\n", n);
+        if (hlen < 0 || buf_append(buf, header, (size_t)hlen) != 0) return -1;
         for (size_t i = 0; i < n; i++) {
-          if (resp_append_object(buf, cap, len, &o->u.arr.elem[i]) != 0) return -1;
+          if (resp_append_object(buf, &o->u.arr.elem[i]) != 0) return -1;
         }
         break;
       }
@@ -547,39 +606,21 @@ static int resp_append_object(char **buf, size_t *cap, size_t *len, const resp_o
   return 0;
 }
 
-int resp_encode_array(int argc, const resp_object *const *argv, char **out_buf, size_t *out_len) {
-  size_t cap = 64;
-  size_t len = 0;
-  char  *buf = malloc(cap);
-  if (!buf) return -1;
-  len += (size_t)snprintf(buf + len, cap - len, "*%d\r\n", argc);
-  if (len >= cap) {
-    free(buf);
-    return -1;
-  }
+int resp_encode_array(int argc, const resp_object *const *argv, struct buf *out_buf) {
+  if (!out_buf) return -1;
+  char header[32];
+  int  hlen = snprintf(header, sizeof(header), "*%d\r\n", argc);
+  if (hlen < 0 || buf_append(out_buf, header, (size_t)hlen) != 0) return -1;
   for (int i = 0; i < argc; i++) {
-    if (resp_append_object(&buf, &cap, &len, argv[i]) != 0) {
-      free(buf);
-      return -1;
-    }
+    if (resp_append_object(out_buf, argv[i]) != 0) return -1;
   }
-  *out_buf = buf;
-  *out_len = len;
-  return 0;
+  return resp_buf_terminate(out_buf);
 }
 
-int resp_serialize(const resp_object *o, char **out_buf, size_t *out_len) {
-  size_t cap = 64;
-  size_t len = 0;
-  char  *buf = malloc(cap);
-  if (!buf) return -1;
-  if (resp_append_object(&buf, &cap, &len, o) != 0) {
-    free(buf);
-    return -1;
-  }
-  *out_buf = buf;
-  *out_len = len;
-  return 0;
+int resp_serialize(const resp_object *o, struct buf *out_buf) {
+  if (!out_buf) return -1;
+  if (resp_append_object(out_buf, o) != 0) return -1;
+  return resp_buf_terminate(out_buf);
 }
 
 resp_object *resp_array_init(void) {
@@ -595,7 +636,10 @@ resp_object *resp_simple_init(const char *value) {
   resp_object *o = calloc(1, sizeof(resp_object));
   if (!o) return NULL;
   o->type = RESPT_SIMPLE;
-  o->u.s  = value ? strdup(value) : NULL;
+  if (resp_buf_set(&o->u.s, value ? value : "", value ? strlen(value) : 0) != 0) {
+    free(o);
+    return NULL;
+  }
   return o;
 }
 
@@ -615,8 +659,7 @@ resp_object *resp_error_init(const char *value) {
   resp_object *o = calloc(1, sizeof(resp_object));
   if (!o) return NULL;
   o->type = RESPT_ERROR;
-  o->u.s  = strdup(value ? value : "");
-  if (!o->u.s) {
+  if (resp_buf_set(&o->u.s, value ? value : "", value ? strlen(value) : 0) != 0) {
     free(o);
     return NULL;
   }
@@ -627,13 +670,12 @@ int resp_array_append_simple(resp_object *destination, const char *str) {
   resp_object *o = calloc(1, sizeof(resp_object));
   if (!o) return -1;
   o->type = RESPT_SIMPLE;
-  o->u.s  = strdup(str ? str : "");
-  if (!o->u.s) {
+  if (resp_buf_set(&o->u.s, str ? str : "", str ? strlen(str) : 0) != 0) {
     free(o);
     return -1;
   }
   if (resp_array_append_obj(destination, o) != 0) {
-    free(o->u.s);
+    buf_clear(&o->u.s);
     free(o);
     return -1;
   }
@@ -644,30 +686,28 @@ int resp_array_append_error(resp_object *destination, const char *str) {
   resp_object *o = calloc(1, sizeof(resp_object));
   if (!o) return -1;
   o->type = RESPT_ERROR;
-  o->u.s  = strdup(str ? str : "");
-  if (!o->u.s) {
+  if (resp_buf_set(&o->u.s, str ? str : "", str ? strlen(str) : 0) != 0) {
     free(o);
     return -1;
   }
   if (resp_array_append_obj(destination, o) != 0) {
-    free(o->u.s);
+    buf_clear(&o->u.s);
     free(o);
     return -1;
   }
   return 0;
 }
 
-int resp_array_append_bulk(resp_object *destination, const char *str) {
+int resp_array_append_bulk(resp_object *destination, const struct buf *value) {
   resp_object *o = calloc(1, sizeof(resp_object));
   if (!o) return -1;
   o->type = RESPT_BULK;
-  o->u.s  = strdup(str ? str : "");
-  if (!o->u.s) {
+  if (resp_buf_set(&o->u.s, value ? value->dat : NULL, value ? value->len : 0) != 0) {
     free(o);
     return -1;
   }
   if (resp_array_append_obj(destination, o) != 0) {
-    free(o->u.s);
+    buf_clear(&o->u.s);
     free(o);
     return -1;
   }
