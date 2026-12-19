@@ -35,6 +35,19 @@ typedef struct resp_object resp_object;
 /// Then include `lib/.dep/config.mk` in your makefile and add
 /// `-Ilib/.dep/include` to your compiler flags.
 ///
+/// Scheduler
+/// ---------
+///
+/// [finwo/scheduler](https://git.finwo.net/lib/scheduler.c) defines
+/// `FINWO_HAVE_SCHEDULER` through its `export.mk`. When that macro is set,
+/// `resp_read` calls `sched_fd_await(fd, POLLIN)` before every read. Inside a
+/// scheduler task that parks the task instead of blocking the thread. Outside a
+/// task `sched_fd_await` returns at once and the read blocks as usual. Without
+/// the macro the awaits compile out.
+///
+/// resp does not list the scheduler as a dependency, so a consumer decides
+/// whether it is present.
+///
 /// Usage
 /// -----
 ///
@@ -102,7 +115,8 @@ struct resp_object {
 /// <details>
 ///   <summary>resp_read(fd)</summary>
 ///
-///   Reads one value from a file descriptor.
+///   Reads one value from a file descriptor. Blocks on it, or parks the calling
+///   scheduler task when `FINWO_HAVE_SCHEDULER` is defined.
 ///
 ///   Returns a new object, or NULL on error or incomplete data. The caller owns
 ///   the result and must call `resp_free()`.
@@ -280,6 +294,16 @@ resp_object *resp_deep_copy(const resp_object *o);
 ///
 /// ```sh
 /// make test
+/// ```
+///
+/// The scheduler integration lives in its own dep project in `test/scheduler`,
+/// which keeps the scheduler out of resp's dependency list. It is not part of
+/// `make test`:
+///
+/// ```sh
+/// cd test/scheduler
+/// dep install
+/// make run
 /// ```
 ///
 /// License

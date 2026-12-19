@@ -1,3 +1,5 @@
 *.o
 /lib/
 /test/basic
+/test/scheduler/lib/
+/test/scheduler/test_sched

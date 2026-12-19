@@ -6,6 +6,11 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifdef FINWO_HAVE_SCHEDULER
+#include <finwo/scheduler.h>
+#include <poll.h>
+#endif
+
 #define MAX_BULK_LEN (256 * 1024)
 #define LINE_BUF     4096
 
@@ -299,6 +304,9 @@ static int resp_read_byte(int fd) {
   unsigned char c;
   ssize_t       n;
   do {
+#ifdef FINWO_HAVE_SCHEDULER
+    sched_fd_await(fd, POLLIN);
+#endif
     n = read(fd, &c, 1);
   } while (n < 0 && errno == EINTR);
   if (n != 1) {
@@ -396,6 +404,9 @@ resp_object *resp_read(int fd) {
           }
           size_t got = 0;
           while (got < (size_t)len) {
+#ifdef FINWO_HAVE_SCHEDULER
+            sched_fd_await(fd, POLLIN);
+#endif
             ssize_t n = read(fd, tmp + got, (size_t)len - got);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
